@@ -13,10 +13,100 @@
 // limitations under the License.
 
 #include <ros_sensor.h>
+#include "atd_native_stream_stats.h"
 #include <assert.h>
 
 using namespace realsense2_camera;
 using namespace rs2;
+
+namespace realsense2_camera
+{
+    class FrequencyDiagnostics
+    {
+    public:
+        FrequencyDiagnostics(const std::string& name, int fps,
+                             std::shared_ptr<diagnostic_updater::Updater> updater, bool native)
+            : _expected_fps(fps),
+              _frequency(diagnostic_updater::FrequencyStatusParam(&_expected_fps, &_expected_fps, 0.1, 10), name),
+              _updater(std::move(updater)), _native_name(name + " SDK ingress")
+        {
+            _updater->add(_frequency);
+            if (!native)
+                return;
+
+            _native = std::make_shared<NativeStreamStats>(fps);
+            _updater->add(_native_name, [stats = _native, fps, previous = NativeStreamStats::Snapshot{}]
+                         (diagnostic_updater::DiagnosticStatusWrapper& status) mutable
+            {
+                const auto current = stats->snapshot();
+                using Level = diagnostic_msgs::msg::DiagnosticStatus;
+                if (current.callback_age_ms >= 1000.0)
+                    status.summary(Level::ERROR, "No SDK callback for at least one second");
+                else if (current.counter_gaps > previous.counter_gaps ||
+                         current.counter_repeats > previous.counter_repeats ||
+                         current.counter_regressions > previous.counter_regressions ||
+                         current.timestamp_gaps > previous.timestamp_gaps ||
+                         current.timestamp_regressions > previous.timestamp_regressions)
+                    status.summary(Level::WARN, "SDK ingress discontinuity");
+                else if (current.frames == 0)
+                    status.summary(Level::STALE, "Waiting for SDK callbacks");
+                else
+                    status.summary(Level::OK, "SDK callbacks active");
+
+                status.add("expected_fps", fps);
+                status.add("callback_frames", current.frames);
+                status.add("device_counter_frames", current.counter_frames);
+                status.add("device_timestamp_frames", current.timestamp_frames);
+                status.add("counter_gaps", current.counter_gaps);
+                status.add("missing_counter_slots", current.missing_counter_slots);
+                status.add("counter_repeats", current.counter_repeats);
+                status.add("counter_regressions", current.counter_regressions);
+                status.add("device_timestamp_gaps", current.timestamp_gaps);
+                status.add("device_timestamp_regressions", current.timestamp_regressions);
+                status.add("max_device_interval_ms", current.max_device_interval_ms);
+                status.add("last_callback_age_ms", current.callback_age_ms);
+                previous = current;
+            });
+        }
+
+        ~FrequencyDiagnostics()
+        {
+            if (_native)
+                _updater->removeByName(_native_name);
+            _updater->removeByName(_frequency.getName());
+        }
+
+        void observe(const rs2::frame& frame)
+        {
+            if (!_native)
+                return;
+            const auto arrival = NativeStreamStats::Clock::now();
+            int64_t counter = -1;
+            int64_t timestamp = -1;
+            try
+            {
+                if (frame.supports_frame_metadata(RS2_FRAME_METADATA_FRAME_COUNTER))
+                    counter = frame.get_frame_metadata(RS2_FRAME_METADATA_FRAME_COUNTER);
+                if (frame.supports_frame_metadata(RS2_FRAME_METADATA_FRAME_TIMESTAMP))
+                    timestamp = frame.get_frame_metadata(RS2_FRAME_METADATA_FRAME_TIMESTAMP);
+            }
+            catch (const rs2::error&)
+            {
+                // Count the callback even when SDK metadata cannot be read.
+            }
+            _native->observe(counter, timestamp, arrival);
+        }
+
+        void tick() { _frequency.tick(); }
+
+    private:
+        double _expected_fps;
+        diagnostic_updater::FrequencyStatus _frequency;
+        std::shared_ptr<diagnostic_updater::Updater> _updater;
+        const std::string _native_name;
+        std::shared_ptr<NativeStreamStats> _native;
+    };
+}
 
 #define SAFE_SET_OPTION(opt, val)                                    \
     if (this->supports(opt))                                          \
@@ -70,25 +160,9 @@ RosSensor::RosSensor(rs2::sensor sensor,
     _update_sensor_func(update_sensor_func),
     _hardware_reset_func(hardware_reset_func),
     _diagnostics_updater(diagnostics_updater),
+    _is_rosbag_file(is_rosbag_file),
     _force_image_default_qos(force_image_default_qos)
 {
-    _frame_callback = [this](rs2::frame frame)
-        {
-            auto stream_type = frame.get_profile().stream_type();
-            auto stream_index = frame.get_profile().stream_index();
-            stream_index_pair sip{stream_type, stream_index};
-            try
-            {
-                _origin_frame_callback(frame);
-                if (_frequency_diagnostics.find(sip) != _frequency_diagnostics.end())
-                    _frequency_diagnostics.at(sip).Tick();
-            }
-            catch(const std::exception& ex)
-            {
-                // don't tick the frequency diagnostics for this publisher
-                ROS_ERROR_STREAM("An error has occurred during frame callback: " << ex.what());
-            }
-        };
     setParameters(is_rosbag_file);
 }
 
@@ -256,29 +330,73 @@ bool RosSensor::start(const std::vector<stream_profile>& profiles)
 {
     if (get_active_streams().size() > 0)
         return false;
+    auto diagnostics = std::make_shared<StreamDiagnostics>();
+    for (const auto& profile : profiles)
+    {
+        ROS_INFO_STREAM("Open profile: " << ProfilesManager::profile_string(profile));
+        const stream_index_pair sip(profile.stream_type(), profile.stream_index());
+        if (_diagnostics_updater && profile.fps() > 0)
+        {
+            diagnostics->emplace(sip, std::make_unique<FrequencyDiagnostics>(
+                STREAM_NAME(sip), profile.fps(), _diagnostics_updater, !_is_rosbag_file));
+        }
+    }
+
     setupErrorCallback();
     rs2::sensor::open(profiles);
-
-    for (auto& profile : profiles)
-    ROS_INFO_STREAM("Open profile: " << ProfilesManager::profile_string(profile));
-
-    rs2::sensor::start(_frame_callback);
-
-    for (auto& profile : profiles)
+    try
     {
-        stream_index_pair sip(profile.stream_type(), profile.stream_index());
-        if (_diagnostics_updater)
-            _frequency_diagnostics.emplace(sip, FrequencyDiagnostics(STREAM_NAME(sip), profile.fps(), _diagnostics_updater));
+        // This map is immutable from the first callback onward. A late callback
+        // cannot touch a subsequent stream session's counters.
+        const std::weak_ptr<const StreamDiagnostics> active_diagnostics = diagnostics;
+        rs2::sensor::start([this, active_diagnostics](rs2::frame frame)
+        {
+            try
+            {
+                const auto active = active_diagnostics.lock();
+                if (!active)
+                    return;
+                FrequencyDiagnostics* diagnostic = nullptr;
+                if (!active->empty())
+                {
+                    const auto profile = frame.get_profile();
+                    const auto entry = active->find({profile.stream_type(), profile.stream_index()});
+                    if (entry != active->end())
+                        diagnostic = entry->second.get();
+                }
+                if (diagnostic)
+                    diagnostic->observe(frame);
+                _origin_frame_callback(frame);
+                if (diagnostic)
+                    diagnostic->tick();
+            }
+            catch (const std::exception& ex)
+            {
+                ROS_ERROR_STREAM("An error has occurred during frame callback: " << ex.what());
+            }
+        });
     }
+    catch (...)
+    {
+        try { close(); }
+        catch (const std::exception& ex)
+        {
+            ROS_ERROR_STREAM("Failed to close sensor after start error: " << ex.what());
+        }
+        throw;
+    }
+    _stream_diagnostics = std::move(diagnostics);
     return true;
 }
 
 void RosSensor::stop()
 {
     if (get_active_streams().size() == 0)
+    {
+        _stream_diagnostics.reset();
         return;
+    }
     ROS_INFO_STREAM("Stop Sensor: " << rs2_to_ros(get_info(RS2_CAMERA_INFO_NAME)));
-    _frequency_diagnostics.clear();
 
     try
     {
@@ -297,6 +415,7 @@ void RosSensor::stop()
     {
         ROS_ERROR_STREAM("Exception: " << __FILE__ << ":" << __LINE__ << ":" << e.what());
     }
+    _stream_diagnostics.reset();
     ROS_INFO_STREAM("Close Sensor - Done. ");
 }
 
