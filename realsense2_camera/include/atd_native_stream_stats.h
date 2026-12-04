@@ -13,6 +13,7 @@ namespace realsense2_camera
     {
     public:
         using Clock = std::chrono::steady_clock;
+        enum class GpuMapping { unchecked, unmapped, mapped };
 
         struct Snapshot
         {
@@ -25,6 +26,8 @@ namespace realsense2_camera
             uint64_t counter_regressions = 0;
             uint64_t timestamp_regressions = 0;
             uint64_t timestamp_gaps = 0;
+            uint64_t gpu_pointer_checks = 0;
+            uint64_t gpu_mapped_frames = 0;
             double max_device_interval_ms = 0;
             double callback_age_ms = 0;
         };
@@ -33,10 +36,15 @@ namespace realsense2_camera
             : _gap_threshold_us(1.5e6 / fps), _last_arrival(start)
         {}
 
-        void observe(int64_t counter, int64_t timestamp_us, Clock::time_point arrival = Clock::now())
+        void observe(int64_t counter, int64_t timestamp_us, Clock::time_point arrival = Clock::now(),
+                     GpuMapping gpu_mapping = GpuMapping::unchecked)
         {
             std::lock_guard<std::mutex> lock(_mutex);
             ++_data.frames;
+            if (gpu_mapping != GpuMapping::unchecked)
+                ++_data.gpu_pointer_checks;
+            if (gpu_mapping == GpuMapping::mapped)
+                ++_data.gpu_mapped_frames;
             _last_arrival = std::max(_last_arrival, arrival);
 
             if (counter >= 0)

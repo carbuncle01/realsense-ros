@@ -62,3 +62,17 @@ TEST(NativeStreamStatsTest, BreaksContinuityAcrossMissingMetadata)
     EXPECT_EQ(result.timestamp_gaps, 0u);
     EXPECT_DOUBLE_EQ(result.callback_age_ms, 0.0);
 }
+
+TEST(NativeStreamStatsTest, CountsOnlyFramesExaminedForGpuMapping)
+{
+    const NativeStreamStats::Clock::time_point start{};
+    NativeStreamStats stats(30, start);
+    stats.observe(-1, -1, start);
+    stats.observe(-1, -1, start, NativeStreamStats::GpuMapping::unmapped);
+    stats.observe(-1, -1, start, NativeStreamStats::GpuMapping::mapped);
+
+    const auto result = stats.snapshot(start);
+    EXPECT_EQ(result.frames, 3u);
+    EXPECT_EQ(result.gpu_pointer_checks, 2u);
+    EXPECT_EQ(result.gpu_mapped_frames, 1u);
+}

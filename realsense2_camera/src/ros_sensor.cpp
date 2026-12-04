@@ -15,6 +15,7 @@
 #include <ros_sensor.h>
 #include "atd_native_stream_stats.h"
 #include <assert.h>
+#include <cstdlib>
 
 using namespace realsense2_camera;
 using namespace rs2;
@@ -25,10 +26,12 @@ namespace realsense2_camera
     {
     public:
         FrequencyDiagnostics(const std::string& name, int fps,
-                             std::shared_ptr<diagnostic_updater::Updater> updater, bool native)
+                             std::shared_ptr<diagnostic_updater::Updater> updater, bool native,
+                             bool probe_gpu_mapping)
             : _expected_fps(fps),
               _frequency(diagnostic_updater::FrequencyStatusParam(&_expected_fps, &_expected_fps, 0.1, 10), name),
-              _updater(std::move(updater)), _native_name(name + " SDK ingress")
+              _updater(std::move(updater)), _native_name(name + " SDK ingress"),
+              _probe_gpu_mapping(probe_gpu_mapping)
         {
             _updater->add(_frequency);
             if (!native)
@@ -63,6 +66,8 @@ namespace realsense2_camera
                 status.add("counter_regressions", current.counter_regressions);
                 status.add("device_timestamp_gaps", current.timestamp_gaps);
                 status.add("device_timestamp_regressions", current.timestamp_regressions);
+                status.add("gpu_pointer_checks", current.gpu_pointer_checks);
+                status.add("gpu_mapped_frames", current.gpu_mapped_frames);
                 status.add("max_device_interval_ms", current.max_device_interval_ms);
                 status.add("last_callback_age_ms", current.callback_age_ms);
                 previous = current;
@@ -94,7 +99,13 @@ namespace realsense2_camera
             {
                 // Count the callback even when SDK metadata cannot be read.
             }
-            _native->observe(counter, timestamp, arrival);
+            auto gpu_mapping = NativeStreamStats::GpuMapping::unchecked;
+            if (_probe_gpu_mapping && frame.is<rs2::video_frame>())
+            {
+                gpu_mapping = rs2_get_frame_gpu_data(frame.get(), nullptr)
+                    ? NativeStreamStats::GpuMapping::mapped : NativeStreamStats::GpuMapping::unmapped;
+            }
+            _native->observe(counter, timestamp, arrival, gpu_mapping);
         }
 
         void tick() { _frequency.tick(); }
@@ -104,6 +115,7 @@ namespace realsense2_camera
         diagnostic_updater::FrequencyStatus _frequency;
         std::shared_ptr<diagnostic_updater::Updater> _updater;
         const std::string _native_name;
+        const bool _probe_gpu_mapping;
         std::shared_ptr<NativeStreamStats> _native;
     };
 }
@@ -331,6 +343,8 @@ bool RosSensor::start(const std::vector<stream_profile>& profiles)
     if (get_active_streams().size() > 0)
         return false;
     auto diagnostics = std::make_shared<StreamDiagnostics>();
+    const auto mode = std::getenv("ATD_REALSENSE_CUDA_MODE");
+    const bool probe_gpu_mapping = mode && (std::string(mode) == "cuda" || std::string(mode) == "zero-copy");
     for (const auto& profile : profiles)
     {
         ROS_INFO_STREAM("Open profile: " << ProfilesManager::profile_string(profile));
@@ -338,7 +352,7 @@ bool RosSensor::start(const std::vector<stream_profile>& profiles)
         if (_diagnostics_updater && profile.fps() > 0)
         {
             diagnostics->emplace(sip, std::make_unique<FrequencyDiagnostics>(
-                STREAM_NAME(sip), profile.fps(), _diagnostics_updater, !_is_rosbag_file));
+                STREAM_NAME(sip), profile.fps(), _diagnostics_updater, !_is_rosbag_file, probe_gpu_mapping));
         }
     }
 
