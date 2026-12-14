@@ -436,6 +436,7 @@ namespace realsense2_camera
         bool _is_profile_changed;
         bool _is_align_depth_changed;
 
+        std::atomic<uint64_t> _infra1_published{0}, _infra2_published{0};
         std::shared_ptr<diagnostic_updater::Updater> _diagnostics_updater;
         rs2::stream_profile _base_profile;
 

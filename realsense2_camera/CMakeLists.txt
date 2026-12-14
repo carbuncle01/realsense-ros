@@ -415,6 +415,11 @@ install(
   DESTINATION include
 )
 
+# Let launchers detect the splitter in the installed driver package.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atd-emitter-split-v1" "atd_emitter_split\n")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/atd-emitter-split-v1"
+    DESTINATION share/${PROJECT_NAME})
+
 # Install launch files
 install(DIRECTORY
     launch

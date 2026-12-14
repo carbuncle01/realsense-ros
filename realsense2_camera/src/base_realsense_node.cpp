@@ -1424,6 +1424,11 @@ void BaseRealSenseNode::publishFrame(
                 // Transfer the unique pointer ownership to the RMW
                 sensor_msgs::msg::Image *msg_address = img_msg_ptr.get();
                 image_publisher->publish(std::move(img_msg_ptr));
+                if (&image_publishers == &_image_publishers)
+                {
+                    if (stream == INFRA1) _infra1_published.fetch_add(1, std::memory_order_relaxed);
+                    if (stream == INFRA2) _infra2_published.fetch_add(1, std::memory_order_relaxed);
+                }
 
                 ROS_DEBUG_STREAM(rs2_stream_to_string(f.get_profile().stream_type()) << " stream published, message address: " << std::hex << msg_address);
             }
@@ -1580,6 +1585,13 @@ void BaseRealSenseNode::startDiagnosticsUpdater()
         _diagnostics_updater = std::make_shared<diagnostic_updater::Updater>(&_node, _diagnostics_period);
 
         _diagnostics_updater->setHardwareID(serial_no);
+
+        _diagnostics_updater->add("IR ROS publish", [this](diagnostic_updater::DiagnosticStatusWrapper& status)
+        {
+            status.summary(0, "Completed raw image publish calls");
+            status.add("infra1_published", _infra1_published.load(std::memory_order_relaxed));
+            status.add("infra2_published", _infra2_published.load(std::memory_order_relaxed));
+        });
 
         _diagnostics_updater->add("Temperatures", [this](diagnostic_updater::DiagnosticStatusWrapper& status)
         {

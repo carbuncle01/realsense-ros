@@ -14,6 +14,7 @@
 
 #include <ros_sensor.h>
 #include "atd_native_stream_stats.h"
+#include "atd_emitter_driver.hpp"
 #include <assert.h>
 #include <cstdlib>
 
@@ -27,7 +28,7 @@ namespace realsense2_camera
     public:
         FrequencyDiagnostics(const std::string& name, int fps,
                              std::shared_ptr<diagnostic_updater::Updater> updater, bool native,
-                             bool probe_gpu_mapping)
+                             bool probe_gpu_mapping, std::shared_ptr<CameraSplit> split)
             : _expected_fps(fps),
               _frequency(diagnostic_updater::FrequencyStatusParam(&_expected_fps, &_expected_fps, 0.1, 10), name),
               _updater(std::move(updater)), _native_name(name + " SDK ingress"),
@@ -38,7 +39,7 @@ namespace realsense2_camera
                 return;
 
             _native = std::make_shared<NativeStreamStats>(fps);
-            _updater->add(_native_name, [stats = _native, fps, previous = NativeStreamStats::Snapshot{}]
+            _updater->add(_native_name, [stats = _native, fps, split, previous = NativeStreamStats::Snapshot{}]
                          (diagnostic_updater::DiagnosticStatusWrapper& status) mutable
             {
                 const auto current = stats->snapshot();
@@ -70,6 +71,7 @@ namespace realsense2_camera
                 status.add("gpu_mapped_frames", current.gpu_mapped_frames);
                 status.add("max_device_interval_ms", current.max_device_interval_ms);
                 status.add("last_callback_age_ms", current.callback_age_ms);
+                if (split) reportEmitter(status, split->snapshot());
                 previous = current;
             });
         }
@@ -342,6 +344,13 @@ bool RosSensor::start(const std::vector<stream_profile>& profiles)
 {
     if (get_active_streams().size() > 0)
         return false;
+    std::shared_ptr<CameraSplit> split;
+    if (!_is_rosbag_file && this->rs2::sensor::is<rs2::depth_sensor>() &&
+        _params.getParameters()->getOrDeclareParameter<bool>("atd_emitter_split", false))
+    {
+        checkSplitProfiles(*this, profiles);
+        split = std::make_shared<CameraSplit>();
+    }
     auto diagnostics = std::make_shared<StreamDiagnostics>();
     const auto mode = std::getenv("ATD_REALSENSE_CUDA_MODE");
     const bool probe_gpu_mapping = mode && (std::string(mode) == "cuda" || std::string(mode) == "zero-copy");
@@ -352,7 +361,8 @@ bool RosSensor::start(const std::vector<stream_profile>& profiles)
         if (_diagnostics_updater && profile.fps() > 0)
         {
             diagnostics->emplace(sip, std::make_unique<FrequencyDiagnostics>(
-                STREAM_NAME(sip), profile.fps(), _diagnostics_updater, !_is_rosbag_file, probe_gpu_mapping));
+                STREAM_NAME(sip), profile.fps(), _diagnostics_updater, !_is_rosbag_file, probe_gpu_mapping,
+                sip == DEPTH ? split : nullptr));
         }
     }
 
@@ -363,7 +373,7 @@ bool RosSensor::start(const std::vector<stream_profile>& profiles)
         // This map is immutable from the first callback onward. A late callback
         // cannot touch a subsequent stream session's counters.
         const std::weak_ptr<const StreamDiagnostics> active_diagnostics = diagnostics;
-        rs2::sensor::start([this, active_diagnostics](rs2::frame frame)
+        rs2::sensor::start([this, active_diagnostics, split](rs2::frame frame)
         {
             try
             {
@@ -380,7 +390,10 @@ bool RosSensor::start(const std::vector<stream_profile>& profiles)
                 }
                 if (diagnostic)
                     diagnostic->observe(frame);
-                _origin_frame_callback(frame);
+                if (split)
+                    splitEmitterFrame(*split, std::move(frame), _origin_frame_callback);
+                else
+                    _origin_frame_callback(frame);
                 if (diagnostic)
                     diagnostic->tick();
             }
